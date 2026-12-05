@@ -1,14 +1,14 @@
 /*************************************************************
- * JavDB 会员(VIP) + 播放 解锁 · Quantumult X   v3
- * 诊断版：会弹通知，告诉你脚本到底有没有跑、播放接口长什么样
+ * JavDB 会员(VIP) + 播放 解锁 · Quantumult X   v4
+ * 带心跳：只要 App 有一丁点流量经过，1 分钟内必弹一次通知
  *************************************************************/
 
 const CFG = {
   farIso: "2099-12-31T23:59:59+08:00",
   farTs: 4102415999,
   maxDepth: 10,
-  notify: true,      // 弹通知（诊断用，看完可以改 false）
-  brute: true,       // 暴力模式：把券/次数/余额也拉满
+  notify: true,
+  brute: true,
   debug: true,
 };
 
@@ -17,14 +17,13 @@ const TRUE_KEYS = new Set([
   "ispremium","ismember","vipflag","showvipbanner","vipenable","vipenabled",
   "vipvalid","isvipaccount","canplay","canplayfull","canplayhd","canplay4k",
   "canwatch","candownload","canview","canviewfull","hasprivilege","isenjoy",
+  "needvip","isneedvip","paywall","islocked","locked",
 ]);
-
 const DATE_KEYS = new Set([
   "vipexpiredat","vipexpireat","vipexpiretime","vipexpiredtime","vipexpiredate",
   "vipendat","vipendtime","mineexpiredat","memberexpiredat","memberexpireat",
   "vipdeadline","vipduedate","vipexpiredon","subscribeduntil","paywalluntil",
 ]);
-
 const NUM_KEYS = new Set([
   "viplevel","memberlevel","viptype","vippermission","vippriority",
   "tickets","ticket","balance","quota","remain","remaining","leftcount",
@@ -32,13 +31,8 @@ const NUM_KEYS = new Set([
 ]);
 
 const norm = (k) => String(k).toLowerCase().replace(/[_\-\s]/g, "");
-
-function asBool(v) {
-  if (typeof v === "number") return 1;
-  if (typeof v === "string") return "1";
-  return true;
-}
-function asDate(v) { return typeof v === "number" ? CFG.farTs : CFG.farIso; }
+const asBool = (v) => typeof v === "number" ? 1 : (typeof v === "string" ? "1" : true);
+const asDate = (v) => typeof v === "number" ? CFG.farTs : CFG.farIso;
 
 let hits = [];
 function walk(node, depth) {
@@ -46,6 +40,12 @@ function walk(node, depth) {
   if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) walk(node[i], depth + 1); return; }
   for (const k of Object.keys(node)) {
     const v = node[k], nk = norm(k);
+    // needvip / islocked 这类"要求会员"的开关要反过来关掉
+    if (nk === "needvip" || nk === "isneedvip" || nk === "paywall" || nk === "islocked" || nk === "locked") {
+      const nv = (typeof v === "number") ? 0 : (typeof v === "string" ? "0" : false);
+      if (nv !== v) { node[k] = nv; hits.push(k + "=0"); }
+      continue;
+    }
     if (TRUE_KEYS.has(nk)) {
       const nv = asBool(v);
       if (nv !== v) { node[k] = nv; hits.push(k + "=1"); }
@@ -88,6 +88,7 @@ function injectUser(root) {
 }
 
 function rawFix(t) {
+  t = t.replace(/("(?:need_vip|is_need_vip|paywall|is_locked|locked)"\s*:\s*)(true|1)/gi, (m,p1)=> p1 + "false");
   t = t.replace(
     /("(?:is_vip|is_vip_user|is_vip_member|isvip|is_vip_forever|is_premium|is_member|vip_flag|show_vip_banner|vip_enable|vip_enabled|can_play|can_watch|can_download|can_view)"\s*:\s*)([^,}\]\s]+)/gi,
     (m, p1, val) => (val === "true" || val === "1") ? m
@@ -102,8 +103,23 @@ function rawFix(t) {
   const url = (typeof $request !== "undefined" && $request && $request.url) ? $request.url : "";
   const body = (typeof $response !== "undefined" && $response && $response.body) ? $response.body : null;
 
-  if (!/\/api\//.test(url)) { $done({}); return; }
+  if (!/jdforrepam\.com|letidi\.com/i.test(url)) { $done({}); return; }
   if (body === null || body === undefined || body === "") { $done({}); return; }
+
+  // ---- 心跳：60 秒内只弹一次，证明拦截链路通了 ----
+  if (CFG.notify) {
+    try {
+      const last = parseInt($persistentStore.read("jdb_hb") || "0", 10);
+      if (Date.now() - last > 60000) {
+        $persistentStore.write(String(Date.now()), "jdb_hb");
+        $notify("JDB ✔ 拦截已生效", "MITM + 脚本都在跑",
+                url.replace(/^https?:\/\//, "").slice(0, 60));
+      }
+    } catch (e) {}
+  }
+
+  // 非 API（图片等）不动内容
+  if (!/\/api\//.test(url)) { $done({}); return; }
 
   let out = null;
   try {
@@ -111,24 +127,16 @@ function rawFix(t) {
     walk(obj, 0);
     const n = injectUser(obj);
     out = JSON.stringify(obj);
-    if (CFG.debug) console.log("[JDB3] " + url + " inj=" + n + " hits=" + hits.slice(0, 12).join(","));
+    if (CFG.debug) console.log("[JDB4] " + url + " inj=" + n + " hits=" + hits.slice(0, 12).join(","));
   } catch (e) {
     out = rawFix(body);
-    if (CFG.debug) console.log("[JDB3] raw " + url + " " + e);
+    if (CFG.debug) console.log("[JDB4] raw " + url + " " + e);
   }
 
-  if (CFG.notify) {
+  if (CFG.notify && /movie|play|video|stream|m3u8|download|preview|ticket|wallet|plan/i.test(url)) {
     try {
-      // 心跳：证明脚本 + MITM 真的在跑
-      if (/\/api\/v\d\/users(\?|$)/.test(url)) {
-        $notify("JDB ✔ 脚本已生效", "用户接口已拦到并改写", hits.slice(0, 3).join(" ") || "已注入 is_vip");
-      }
-      // 播放相关接口：把 URL 和返回片段弹出来
-      else if (/movie|play|video|stream|m3u8|download|preview|ticket|wallet|plan/i.test(url)) {
-        const short = url.replace(/^https?:\/\//, "").slice(0, 70);
-        const peek = String(out || body).replace(/\s+/g, " ").slice(0, 200);
-        $notify("JDB 播放接口", short, peek);
-      }
+      $notify("JDB 播放相关", url.replace(/^https?:\/\//, "").slice(0, 60),
+              String(out || body).replace(/\s+/g, " ").slice(0, 180));
     } catch (e) {}
   }
 
